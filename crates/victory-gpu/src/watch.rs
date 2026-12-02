@@ -3624,10 +3624,10 @@ pub(crate) fn install() {
                 }
             } else {
                 // The change itself took 0.6 to 0.75 ms where the address
-                // space was busy (timelines opt8): waited for that long and
-                // a little more, the processor given up between looks after
-                // the first 100 microseconds.
-                const LONGEST: u128 = 2_000;
+                // space was busy (timelines opt8), and longer under Wine/Proton:
+                // waited for that long and a little more, the processor given
+                // up between looks after the first 100 microseconds.
+                const LONGEST: u128 = 50_000;
                 const MOST: u32 = 8;
                 while OPENING.any(block, block + 1) {
                     if OPEN_DONE.any(block, block + 1) {
@@ -3695,9 +3695,21 @@ pub(crate) fn install() {
         if writable(at) {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        if ours.is_none() {
+            if came_back(at, true) {
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
+            tracing::warn!(
+                at = format_args!("{at:#x}"),
+                block = format_args!("{block:#x}"),
+                protected = PROTECTED.any(block, block + 1),
+                opening = OPENING.any(block, block + 1),
+                open_done = OPEN_DONE.any(block, block + 1),
+                "watch::on_write: unhandled write fault"
+            );
+        }
         match ours {
             Some(exit) => fail(exit),
-            None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }
