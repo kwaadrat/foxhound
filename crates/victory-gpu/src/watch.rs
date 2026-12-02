@@ -2880,12 +2880,32 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
-            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0
-                && !matches!(old, PAGE_READONLY | PAGE_READWRITE)
-            {
-                // Not what we left there: the address is other memory's
-                // (code's, say), which keeps its protection.
-                VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+            if VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) != 0 {
+                if !matches!(old, PAGE_READONLY | PAGE_READWRITE) {
+                    // Not what we left there: the address is other memory's
+                    // (code's, say), which keeps its protection.
+                    VirtualProtect((block * BLOCK) as *const _, BLOCK, old, &mut old);
+                }
+            } else {
+                use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+                tracing::warn!(
+                    block = format_args!("{block:#x}"),
+                    error = %std::io::Error::last_os_error(),
+                    "watch::unguard: 64K VirtualProtect failed, falling back per sub-region"
+                );
+                let mut cur = block * BLOCK;
+                let end = cur + BLOCK;
+                while cur < end {
+                    let mut info: MEMORY_BASIC_INFORMATION = std::mem::zeroed();
+                    if VirtualQuery(cur as *const _, &mut info, size_of_val(&info)) == 0 || info.RegionSize == 0 {
+                        break;
+                    }
+                    let step = info.RegionSize.min(end - cur);
+                    if info.State == MEM_COMMIT && info.Protect == PAGE_READONLY {
+                        VirtualProtect(cur as *const _, step, PAGE_READWRITE, &mut old);
+                    }
+                    cur += step;
+                }
             }
         }
         PROTECTED.clear(block);
@@ -3699,12 +3719,22 @@ pub(crate) fn install() {
             if came_back(at, true) {
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
+            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+            // SAFETY: plain data filled by `VirtualQuery`.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let q = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
             tracing::warn!(
                 at = format_args!("{at:#x}"),
                 block = format_args!("{block:#x}"),
                 protected = PROTECTED.any(block, block + 1),
                 opening = OPENING.any(block, block + 1),
                 open_done = OPEN_DONE.any(block, block + 1),
+                vq_ok = q != 0,
+                state = format_args!("{:#x}", info.State),
+                protect = format_args!("{:#x}", info.Protect),
+                alloc_protect = format_args!("{:#x}", info.AllocationProtect),
+                region_size = format_args!("{:#x}", info.RegionSize),
+                mem_type = format_args!("{:#x}", info.Type),
                 "watch::on_write: unhandled write fault"
             );
         }
